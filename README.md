@@ -7,7 +7,9 @@ Run `python find_combi_v2.py` (Python 3.10 or newer, no extra packages), or use 
 Windows build from the "Build Windows app" run on the Actions tab.
 
 - Paste targets on the left and smaller values on the right, one per line. Decimals work.
-- Each smaller value is used at most once. Groups with fewer numbers are tried first.
+- Each smaller value is used at most once. A smaller value equal to a target is
+  matched first. The other targets are then handled from top to bottom, and each uses
+  the smaller values nearest the top of the list that can add up to it.
 - Negative numbers count as positive unless "Treat negative numbers as negative" is ticked.
 - With many smaller values, a total can often be reached in several ways by coincidence.
   Check that a match makes sense, above all when it uses many numbers.

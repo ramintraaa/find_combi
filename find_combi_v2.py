@@ -414,8 +414,12 @@ class App:
         matched = sum(bool(row.parts) for row in result.rows)
         self._tab_titles(matched, len(result.rows) - matched, len(result.unused))
         self.tabs.select(0 if matched else 1)
-        self.status.configure(text=f"Done in {result.seconds:.1f} seconds. "
-                                   f"{matched} of {len(result.rows)} targets matched.")
+        text = (f"Done in {result.seconds:.1f} seconds. "
+                f"{matched} of {len(result.rows)} targets matched.")
+        unsure = sum(not row.topmost for row in result.rows)
+        if unsure:
+            text += f" Time ran out before the upper-first order was certain for {unsure}."
+        self.status.configure(text=text)
 
     def _export_rows(self):
         yield ("Type", "Value", "Result", "Count", "Made from")

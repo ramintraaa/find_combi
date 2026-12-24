@@ -4,6 +4,7 @@ import unittest
 from collections import Counter
 from decimal import Decimal as D
 from itertools import combinations
+from unittest import mock
 
 import combi_engine as engine
 from combi_engine import IMPOSSIBLE, IN_USE, MATCHED, find_combinations, parse_amount
@@ -74,31 +75,65 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(find_combinations(dec(0), dec(1, 2)).rows[0].status, IMPOSSIBLE)
         self.assertEqual(find_combinations(dec(0), dec(2, -2), True).rows[0].status, MATCHED)
 
+    def test_exact_match_then_upper_values(self):
+        for targets, small, want in (
+            ([10], [1, 5, 5, 9], [[1, 9]]),           # the top value is used if it can be
+            ([10], [6, 4, 10], [[10]]),               # an exact match comes first
+            ([10], [7, 1, 2, 8, 3], [[7, 1, 2]]),     # even if a shorter group exists
+            ([10, 7], [7, 3, 10], [[10], [7]]),
+            ([9, 9], [4, 5, 5, 4], [[4, 5], [5, 4]]),
+        ):
+            result = find_combinations(dec(*targets), dec(*small))
+            self.assertEqual([r.parts for r in result.rows], [dec(*w) for w in want])
+
     def test_against_brute_force(self):
-        """Small cases must match as many targets as is possible at all."""
+        """Small cases must follow the matching order exactly."""
         rng = random.Random(4)
-        for case in range(400):
+        for case in range(600):
             signed = case % 2 == 1
             low = -15 if signed else 1
-            small = [rng.randint(low, 25) for _ in range(rng.randint(1, 8))]
+            small = [rng.randint(low, 25) for _ in range(rng.randint(1, 9))]
             targets = [rng.randint(low, 45) for _ in range(rng.randint(1, 4))]
-            sums = {}
-            for n in range(1, len(small) + 1):
-                for c in combinations(range(len(small)), n):
-                    mask = sum(1 << i for i in c)
-                    sums.setdefault(sum(small[i] for i in c), []).append(mask)
+            free = list(range(len(small)))
+            want = [None] * len(targets)
+            for t, target in enumerate(targets):
+                hit = next((i for i in free if small[i] == target), None)
+                if hit is not None:
+                    want[t] = (hit,)
+                    free.remove(hit)
 
-            def most(k, used):
-                if k == len(targets):
-                    return 0
-                return max([most(k + 1, used)] + [
-                    1 + most(k + 1, used | m) for m in sums.get(targets[k], ()) if not m & used])
+            def groups(ids):
+                negatives = any(small[i] < 0 for i in ids)
+                return sorted((c for n in range(1, len(ids) + 1)
+                               for c in combinations(ids, n)
+                               if sum(small[i] for i in c) == target),
+                              key=lambda c: (c[-1], len(c), c) if negatives else c)
 
+            for t, target in enumerate(targets):
+                if want[t] is None:
+                    usable = [i for i in free if small[i]]
+                    want[t] = next(iter(groups(usable)), ())
+                    free = [i for i in free if i not in want[t]]
             t, s = dec(*targets), dec(*small)
             result = find_combinations(t, s, use_negatives=signed)
-            self.assertEqual(self.check(result, t, s, signed), most(0, 0), (targets, small))
+            self.check(result, t, s, signed)
+            self.assertEqual([r.parts for r in result.rows],
+                             [[s[i] for i in w] for w in want], (targets, small))
             for row, target in zip(result.rows, targets):
-                self.assertEqual(row.status == IMPOSSIBLE, target not in sums)
+                possible = bool(groups(range(len(small))))
+                self.assertEqual(row.status == IMPOSSIBLE, not possible)
+
+    def test_large_amounts_keep_the_same_order(self):
+        """Amounts too large for a quick table use another route."""
+        rng = random.Random(8)
+        for _ in range(5):
+            values = [rng.randint(1, 30_000) for _ in range(60)]
+            ids, target = list(range(60)), sum(values[20:45])
+            want = engine._bitset_search(values, ids, target)
+            with mock.patch.object(engine, "QUICK_TABLE_WORK", 0):
+                got = engine.solve_topmost(
+                    values, ids, target, time.monotonic() + 50, random.Random(1))
+            self.assertEqual(got, (want, True))
 
     def test_search_methods_agree(self):
         rng = random.Random(9)
@@ -109,8 +144,10 @@ class MatchTests(unittest.TestCase):
             ids = list(range(len(values)))
             want = any(sum(c) == target for n in range(1, len(values) + 1)
                        for c in combinations(values, n))
-            for method in (engine._meet_in_middle, engine._bitset_search):
-                group = method(values, ids, target)
+            found = [method(values, ids, target)
+                     for method in (engine._meet_in_middle, engine._bitset_search)]
+            self.assertEqual(*found)
+            for group in found:
                 self.assertEqual(group is not None, want)
                 if group:
                     self.assertEqual(sum(values[i] for i in group), target)
@@ -129,7 +166,8 @@ class MatchTests(unittest.TestCase):
             started = time.monotonic()
             result = find_combinations(targets, small, use_negatives=signed)
             self.assertLess(time.monotonic() - started, 60)
-            self.assertEqual(self.check(result, targets, small, signed), targets_wanted)
+            # The fixed order can leave some targets open, but not most of them.
+            self.assertGreater(self.check(result, targets, small, signed), targets_wanted / 2)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,15 @@
 Finds, for every target, a group of small values that adds up to it exactly.
 Each small value is used at most once across all targets. Amounts are handled
 as whole numbers of the smallest decimal unit, so decimals are always exact.
+
+Matching order:
+1. A small value equal to a target goes to that target.
+2. The other targets are handled from top to bottom. Each takes the group that
+   uses the topmost small values still free: the first value is used if any
+   group with it works, then the second value, and so on.
+   With negatives in the list that rule would add long runs of values that
+   cancel out. There, a target takes the group that reaches least far down the
+   list, and of those the one with the fewest values.
 """
 import random
 import re
@@ -17,11 +26,12 @@ IMPOSSIBLE = "impossible"  # proven: no combination of the small values works
 IN_USE = "in_use"          # possible, but only with values other targets use
 NOT_FOUND = "not_found"    # search limit reached before an answer was certain
 
-FULL_ENUMERATION_MAX = 16      # up to here every subset is listed
 MEET_IN_MIDDLE_MAX = 38        # up to here every subset is covered exactly
-FIVE_ITEM_MAX = 200            # up to here all groups of five are checked
 SUBSET_SIZE = 36               # sample size for the randomised search
 BITSET_BYTES = 400_000_000     # memory allowance for the reachable-sums table
+QUICK_TABLE_WORK = 200_000_000 # table bytes times values: about 0.1 seconds
+HALF_LIMIT = 1 << 19           # most sums to list for one half of the values
+HALF_WORK = 3_000_000          # most steps to spend on listing them
 
 # Optional thousands separators: 1234567, 1,234,567 or 12,34,567.
 _NUMBER = re.compile(r"(?:\d+|\d{1,3}(?:,\d{2,3})*,\d{3})?(?:\.\d*)?")
@@ -67,60 +77,66 @@ def _pair_table(values, ids):
     return table
 
 
-def _small_groups(values, ids, pairs, target, max_size=4):
-    """Yield every group of up to max_size ids that hits target, small first."""
+def _small_groups(values, ids, pairs, target):
+    """Yield groups of up to four ids that hit target, covering every case."""
     for i in ids:
         if values[i] == target:
             yield (i,)
     yield from pairs.get(target, ())
-    if max_size >= 3:
-        for i in ids:
-            for pair in pairs.get(target - values[i], ()):
-                if i < pair[0]:
-                    yield (i, *pair)
-    if max_size >= 4:
-        for total, lefts in pairs.items():
-            rights = pairs.get(target - total)
-            if rights and total <= target - total:
-                for a, b in lefts:
-                    for c, d in rights:
-                        # a < c lists each group of two distinct pairs once
-                        # per pairing; callers drop the repeats.
-                        if a != c and a != d and b != c and b != d:
-                            yield tuple(sorted((a, b, c, d)))
-    if max_size >= 5:
-        for a, b, c in combinations(ids, 3):
-            for d, e in pairs.get(target - values[a] - values[b] - values[c], ()):
-                if d not in (a, b, c) and e not in (a, b, c):
-                    yield tuple(sorted((a, b, c, d, e)))
+    for i in ids:
+        for pair in pairs.get(target - values[i], ()):
+            if i not in pair:
+                yield (i, *pair)
+    for total, lefts in pairs.items():
+        rights = pairs.get(target - total)
+        if rights and total <= target - total:
+            for a, b in lefts:
+                for c, d in rights:
+                    if a != c and a != d and b != c and b != d:
+                        yield (a, b, c, d)
+
+
+class TooMany(Exception):
+    """There are too many sums to list them all."""
 
 
 def _meet_in_middle(values, ids, target):
-    """Check every subset of ids. Returns the smallest hit found, or None."""
+    """Check every subset of ids. Returns the topmost group, or None.
+
+    Without negatives, sums above target are dropped on the way, so this also
+    covers long lists when only a few values fit into target at a time.
+    Raises TooMany if that is still too much.
+    """
+    prune = all(values[i] >= 0 for i in ids)
+
     def subset_sums(part):
-        sums = [0]
-        for i in part:
-            v = values[i]
-            sums += [s + v for s in sums]
-        return sums
+        # Built from the bottom up, so a higher mask means higher values used.
+        sums, masks, work = [0], [0], 0
+        for bit, i in enumerate(reversed(part)):
+            v, flag = values[i], 1 << bit
+            if prune:
+                kept = [k for k, s in enumerate(sums) if s + v <= target]
+                sums += [sums[k] + v for k in kept]
+                masks += [masks[k] | flag for k in kept]
+            else:
+                sums += [s + v for s in sums]
+                masks += [m | flag for m in masks]
+            work += len(sums)
+            if len(sums) > HALF_LIMIT or work > HALF_WORK:
+                raise TooMany
+        return sums, masks
+
+    def members(part, mask):
+        return [i for bit, i in enumerate(reversed(part)) if mask >> bit & 1]
 
     half = len(ids) // 2
-    left, right = ids[:half], ids[half:]
-    where = {}
-    for mask, total in enumerate(subset_sums(left)):
-        where.setdefault(total, mask)
-    best = None
-    for mask, total in enumerate(subset_sums(right)):
+    upper, lower = ids[:half], ids[half:]
+    where = dict(zip(*subset_sums(lower)))
+    for total, mask in zip(*map(reversed, subset_sums(upper))):
         other = where.get(target - total)
         if other is not None and (mask or other):
-            size = bin(mask).count("1") + bin(other).count("1")
-            if best is None or size < best[0]:
-                best = (size, other, mask)
-    if best is None:
-        return None
-    _, a, b = best
-    return tuple(sorted([x for k, x in enumerate(left) if a >> k & 1]
-                        + [x for k, x in enumerate(right) if b >> k & 1]))
+            return tuple(sorted(members(upper, mask) + members(lower, other)))
+    return None
 
 
 def _bitset_size(values, ids, target):
@@ -128,12 +144,13 @@ def _bitset_size(values, ids, target):
 
 
 def _bitset_search(values, ids, target):
-    """Exact search over all reachable sums (target >= 0).
+    """Exact search over all reachable sums (target > 0).
 
-    Bit k of the table means "a sum of k + low can be made". Only some steps
-    are kept, and the ones in between are recomputed when tracing back.
+    Returns the topmost group, or None. Values are added from the bottom up,
+    so tracing back meets the top value first and can prefer to use it. Bit k of the table means "a sum of k + low can be made". Only some steps are
+    kept, and the ones in between are recomputed when tracing back.
     """
-    order = sorted(ids, key=lambda i: -abs(values[i]))
+    order = ids[::-1]
     low = sum(values[i] for i in ids if values[i] < 0)
     window = (1 << _bitset_size(values, ids, target)) - 1
 
@@ -142,27 +159,25 @@ def _bitset_search(values, ids, target):
 
     goal = target - low
     stride = isqrt(len(order)) + 1
-    bits, saved, reached = 1 << -low, {}, None
+    bits, saved = 1 << -low, {}
     for k, i in enumerate(order):
         if k % stride == 0:
             saved[k] = bits
         bits = step(bits, values[i])
-        if bits >> goal & 1:
-            reached = k + 1
-            break
-    if reached is None:
+    if not bits >> goal & 1:
         return None
 
     chosen = []
-    for start in range((reached - 1) // stride * stride, -1, -stride):
-        end = min(start + stride, reached)
+    for start in range((len(order) - 1) // stride * stride, -1, -stride):
+        end = min(start + stride, len(order))
         tables = [saved.pop(start)]
         for k in range(start, end - 1):
             tables.append(step(tables[-1], values[order[k]]))
         for k in range(end - 1, start - 1, -1):
-            if not tables[k - start] >> goal & 1:
+            before = goal - values[order[k]]
+            if before >= 0 and tables[k - start] >> before & 1:
                 chosen.append(order[k])
-                goal -= values[order[k]]
+                goal = before
     return tuple(sorted(chosen))
 
 
@@ -186,217 +201,224 @@ def _sampled_search(values, ids, target, rng):
     return tuple(sorted((*base, *group))) if group else None
 
 
-def solve_one(values, ids, target, deadline, rng):
-    """Find one group for target. Returns (group or None, certain)."""
-    ids = [i for i in ids if values[i] or not target]
-    if not ids:
-        return None, True
-    if target < 0:
-        values = [-v for v in values]
-        target = -target
-    for i in ids:
-        if values[i] == target:
-            return (i,), True
-    if target == 0 and all(values[i] >= 0 for i in ids):
-        return None, True
-    if min(values[i] for i in ids) >= 0:
+def _table_fits(values, ids, target):
+    size = _bitset_size(values, ids, target) // 8
+    return size * 2 * (isqrt(len(ids)) + 2) <= BITSET_BYTES
+
+
+def _exact_search(values, ids, target):
+    """Topmost group or None, whichever method is quick. May raise TooMany."""
+    if (target and _table_fits(values, ids, target)
+            and _bitset_size(values, ids, target) // 8 * len(ids) <= QUICK_TABLE_WORK):
+        return _bitset_search(values, ids, target)
+    return _meet_in_middle(values, ids, target)
+
+
+def _useful(values, ids, target):
+    """Drop values that cannot be part of any group for target (>= 0)."""
+    ids = [i for i in ids if values[i]]
+    if all(values[i] > 0 for i in ids):
         ids = [i for i in ids if values[i] <= target]
-    if target > sum(values[i] for i in ids if values[i] > 0):
-        return None, True
-    unit = gcd(*(values[i] for i in ids))
-    if target % unit:
-        return None, True
-    if unit > 1:
-        values = [v // unit for v in values]
-        target //= unit
+    return ids
 
-    # Fewest numbers first: these are the most believable matches.
-    size = 5 if len(ids) <= FIVE_ITEM_MAX else 4
-    pairs = _pair_table(values, ids)
-    group = next(_small_groups(values, ids, pairs, target, size), None)
-    if group or len(ids) <= size:
-        return group, True
-    del pairs
 
-    if len(ids) <= MEET_IN_MIDDLE_MAX:
-        return _meet_in_middle(values, ids, target), True
-    table_bytes = _bitset_size(values, ids, target) // 8
-    if target and table_bytes * 2 * (isqrt(len(ids)) + 2) <= BITSET_BYTES:
-        return _bitset_search(values, ids, target), True
-    while time.monotonic() < deadline:
+def _find_any(values, ids, target, deadline, rng):
+    """Find any group for target. Returns (group or None, certain)."""
+    if target < 0:
+        values, target = [-v for v in values], -target
+    ids = _useful(values, ids, target)
+    if target > sum(values[i] for i in ids if values[i] > 0) or not ids:
+        return None, True
+    if target % gcd(*(values[i] for i in ids)):
+        return None, True
+    try:
+        return _exact_search(values, ids, target), True
+    except TooMany:
+        pass
+    group = next(_small_groups(values, ids, _pair_table(values, ids), target), None)
+    attempts = 0
+    while not group and time.monotonic() < deadline:
+        if attempts == 3 and target and _table_fits(values, ids, target):
+            return _bitset_search(values, ids, target), True
         group = _sampled_search(values, ids, target, rng)
-        if group:
-            return group, True
-    return None, False
+        attempts += 1
+    return group, bool(group)
+
+
+def _fewest(values, ids, target):
+    """Check every subset of ids. Returns the smallest group, or None."""
+    def subset_sums(part):
+        sums = [(0, 0, 0)]
+        for bit, i in enumerate(reversed(part)):
+            sums += [(s + values[i], n + 1, m | 1 << bit) for s, n, m in sums]
+        return sums
+
+    half = len(ids) // 2
+    upper, lower = ids[:half], ids[half:]
+    where = {}
+    for total, count, mask in subset_sums(lower):
+        if total not in where or count <= where[total][0]:
+            where[total] = count, mask
+    best = None
+    for total, count, mask in reversed(subset_sums(upper)):
+        count2, mask2 = where.get(target - total, (0, None))
+        if mask2 is not None and count + count2 and (best is None or count + count2 < best[0]):
+            best = count + count2, mask, mask2
+    if best is None:
+        return None
+    return tuple(sorted(i for part, mask in ((upper, best[1]), (lower, best[2]))
+                        for bit, i in enumerate(reversed(part)) if mask >> bit & 1))
+
+
+def _nearest_top(values, ids, target, deadline, rng):
+    """solve_topmost for lists with negatives: the shortest start that works."""
+    certain = True
+
+    def search(count):
+        nonlocal certain
+        limit = min(deadline, time.monotonic() + 2)
+        group, sure = _find_any(values, ids[:count], target, limit, rng)
+        certain = certain and sure
+        return group
+
+    low, high = 0, 8
+    while not (group := search(high)):
+        if high >= len(ids):
+            return None, certain
+        low, high = high, high * 2
+    high = min(high, len(ids))
+    while high - low > 1:
+        middle = (low + high) // 2
+        shorter = search(middle)
+        if shorter:
+            high, group = middle, shorter
+        else:
+            low = middle
+    if high <= MEET_IN_MIDDLE_MAX:
+        return _fewest(values, ids[:high], target), certain
+    return group, False
+
+
+def solve_topmost(values, ids, target, deadline, rng):
+    """Find the group for target that uses the topmost values.
+
+    ids must be in list order. Returns (group or None, certain). For a group,
+    certain means it is proven to be the right one by the matching order; for
+    None, it means no group exists.
+    """
+    ids = [i for i in ids if values[i]]
+    if any(values[i] < 0 for i in ids):
+        return _nearest_top(values, ids, target, deadline, rng)
+    if target <= 0:
+        return None, True
+    chosen, certain, fallback = [], True, None
+    while True:
+        ids = _useful(values, ids, target)
+        # Take as long a run from the top as possible, then complete it. A
+        # longer run leaves a smaller amount, which is quicker to search.
+        starts = [0]
+        for i in ids:
+            if starts[-1] + values[i] > target:
+                break
+            starts.append(starts[-1] + values[i])
+        for tries, count in enumerate(range(len(starts) - 1, -1, -1)):
+            rest = target - starts[count]
+            if not rest:
+                return (*chosen, *ids[:count]), certain
+            if tries == 2 and not chosen:
+                group, sure = _find_any(values, ids, target, deadline, rng)
+                if not group:
+                    return None, sure
+                fallback = group
+            if time.monotonic() > deadline:
+                return (*chosen, *fallback) if fallback else None, False
+            pool = _useful(values, ids[count:], rest)
+            if not pool:
+                continue
+            unit = gcd(*(values[i] for i in pool))
+            if rest % unit or rest > sum(values[i] for i in pool):
+                continue
+            small = {i: values[i] // unit for i in pool}
+            try:
+                group = _exact_search(small, pool, rest // unit)
+            except TooMany:
+                pass
+            else:
+                if group:
+                    return (*chosen, *ids[:count], *group), certain
+                continue
+            limit = min(deadline, time.monotonic() + 2)
+            group, sure = _find_any(values, pool, rest, limit, rng)
+            if group:
+                chosen += ids[:count]
+                fallback = group
+                # The next value is too big or was just ruled out.
+                ids, target = ids[count + 1:], rest
+                break
+            certain = certain and sure
+        else:
+            if fallback:  # only reached if a search above ran out of time
+                return (*chosen, *fallback), False
+            return None, certain
 
 
 # -------------------------------------------------------------- many targets
 
-def _candidates(values, ids, target, pairs, subset_sums, cap):
-    """Return (groups as bit masks, whether the list is complete)."""
-    if subset_sums is not None:
-        found = sorted(subset_sums.get(target, ()), key=lambda m: bin(m).count("1"))
-        return found[:cap], len(found) <= cap
-    found = {}
-    for group in _small_groups(values, ids, pairs, target):
-        mask = 0
-        for i in group:
-            mask |= 1 << i
-        found[mask] = None
-        if len(found) >= cap:
-            break
-    return list(found), False
-
-
-def _pack(options, deadline):
-    """Pick non-overlapping groups for as many targets as possible.
-
-    options maps target number to bit masks. Returns (choice, finished).
-    """
-    best = {}
-    goal = sum(1 for masks in options.values() if masks)
-
-    def search(live, chosen):
-        nonlocal best
-        if len(chosen) > len(best):
-            best = dict(chosen)
-        if not live or len(best) == goal:
-            return True
-        if len(chosen) + len(live) <= len(best):
-            return True
-        if time.monotonic() > deadline:
-            return False
-        t = min(live, key=lambda k: len(live[k]))
-        for mask in live[t]:
-            rest = {}
-            for k, masks in live.items():
-                if k != t:
-                    free = [m for m in masks if not m & mask]
-                    if free:
-                        rest[k] = free
-            chosen[t] = mask
-            finished = search(rest, chosen)
-            del chosen[t]
-            if not finished:
-                return False
-            if len(best) == goal:
-                return True
-        return search({k: m for k, m in live.items() if k != t}, chosen)
-
-    finished = search({k: m for k, m in options.items() if m}, {})
-    return best, finished
-
-
 def match_all(targets, values, deadline, progress=lambda done, total, text: None):
     """Match integer targets with integer values.
 
-    Returns (groups, statuses): groups maps target number to value numbers.
+    Returns (groups, statuses, unsure): groups maps target number to value
+    numbers, and unsure holds matched targets whose group is correct but not
+    proven to be the topmost one.
     """
     rng = random.Random(1)
-    groups = {}
-    free = set(range(len(values)))
+    groups, statuses, unsure = {}, {}, set()
     total = len(targets)
-    progress(0, total, "Looking for direct matches")
-
-    # A value equal to a target can always go to that target: anything else
-    # that wanted the value could use the target's other group instead.
+    progress(0, total, "Looking for exact matches")
     by_value = {}
     for i, v in enumerate(values):
         by_value.setdefault(v, []).append(i)
     for t, target in enumerate(targets):
         if by_value.get(target):
-            i = by_value[target].pop(0)
-            groups[t] = (i,)
-            free.discard(i)
+            groups[t] = (by_value[target].pop(0),)
+            statuses[t] = MATCHED
 
-    open_targets = [t for t in range(total) if t not in groups]
-    settled = False
-    if open_targets and free:
-        progress(len(groups), total, "Looking for small groups")
-        ids = sorted(i for i in free if values[i])
-        subset_sums = pairs = None
-        if len(ids) <= FULL_ENUMERATION_MAX:
-            subset_sums, sums = {}, [(0, 0)]
-            wanted = {targets[t] for t in open_targets}
-            for i in ids:
-                sums += [(s + values[i], m | 1 << i) for s, m in sums]
-            for s, m in sums[1:]:
-                if s in wanted:
-                    subset_sums.setdefault(s, []).append(m)
-        else:
-            pairs = _pair_table(values, ids)
-        options, complete = {}, True
-        budget = time.monotonic() + max(0.0, deadline - time.monotonic()) / 3
-        for t in open_targets:
-            if time.monotonic() > budget:
-                complete = False
-                break
-            options[t], whole = _candidates(
-                values, ids, targets[t], pairs, subset_sums,
-                5000 if subset_sums is not None else 200)
-            complete = complete and whole
-        del pairs, subset_sums
-        chosen, finished = _pack(options, min(deadline, time.monotonic() + 3))
-        settled = complete and finished
-        for t, mask in chosen.items():
-            groups[t] = tuple(i for i in ids if mask >> i & 1)
-            free.difference_update(groups[t])
-
-    def solve(target, ids, seconds):
-        limit = min(deadline, time.monotonic() + seconds)
-        return solve_one(values, sorted(ids), target, limit, rng)
-
-    # Longer groups, for whatever is still open.
-    certain = {}
-    if not settled:
-        for t in [t for t in open_targets if t not in groups]:
-            if time.monotonic() > deadline:
-                break
-            progress(len(groups), total, "Looking for larger groups")
-            left = max(1, total - len(groups))
-            share = max(2.0, (deadline - time.monotonic()) / left / 2)
-            group, sure = solve(targets[t], free, share)
-            if group:
-                groups[t] = group
-                free.difference_update(group)
-            else:
-                certain[t] = sure
-
-    # Why is each remaining target open? Ask again with every value allowed.
-    statuses = {t: MATCHED for t in groups}
-    everything = set(range(len(values)))
-    for t in range(total):
-        if t in groups:
-            continue
-        if free == everything and t in certain:
-            statuses[t] = IMPOSSIBLE if certain[t] else NOT_FOUND
-        elif time.monotonic() > deadline:
+    everything = list(range(len(values)))
+    used = {i for group in groups.values() for i in group}
+    waiting = [t for t in range(total) if t not in groups]
+    open_targets = []
+    for k, t in enumerate(waiting):
+        progress(len(groups), total, "Looking for groups")
+        now = time.monotonic()
+        if now > deadline:
             statuses[t] = NOT_FOUND
+            continue
+        # A hard target may use a good part of the time, but not all of it.
+        share = max(2.0, (deadline - now) / min(4, len(waiting) - k))
+        free = [i for i in everything if i not in used]
+        group, sure = solve_topmost(values, free, targets[t],
+                                    min(deadline, now + share), rng)
+        if group:
+            groups[t] = group
+            statuses[t] = MATCHED
+            used.update(group)
+            if not sure:
+                unsure.add(t)
+        elif len(free) == len(values):
+            statuses[t] = IMPOSSIBLE if sure else NOT_FOUND
         else:
-            progress(len(groups), total, "Checking open targets")
-            group, sure = solve(targets[t], everything, 3)
-            statuses[t] = IN_USE if group else IMPOSSIBLE if sure else NOT_FOUND
+            open_targets.append(t)
 
-    # Try to free up values by finding another group for one matched target.
-    if not settled:
-        repair_until = min(deadline, time.monotonic() + 15)
-        for t in [t for t in range(total) if statuses[t] == IN_USE]:
-            for u in sorted(groups, key=lambda k: len(groups[k])):
-                if time.monotonic() > repair_until:
-                    break
-                progress(len(groups), total, "Rearranging matches")
-                pool = free | set(groups[u])
-                first, _ = solve(targets[t], pool, 1)
-                if not first:
-                    continue
-                second, _ = solve(targets[u], pool - set(first), 1)
-                if second:
-                    groups[t], groups[u] = first, second
-                    free = pool - set(first) - set(second)
-                    statuses[t] = MATCHED
-                    break
+    # Why are these open? Ask again with every value allowed.
+    for t in open_targets:
+        statuses[t] = NOT_FOUND
+        if time.monotonic() < deadline:
+            progress(len(groups), total, "Checking open targets")
+            group, sure = _find_any(values, everything, targets[t],
+                                    min(deadline, time.monotonic() + 3), rng)
+            statuses[t] = IN_USE if group else IMPOSSIBLE if sure else NOT_FOUND
     progress(len(groups), total, "Finishing")
-    return groups, statuses
+    return groups, statuses, unsure
 
 
 # ---------------------------------------------------------------- public API
@@ -406,6 +428,7 @@ class Row:
     target: Decimal
     status: str
     parts: list = field(default_factory=list)
+    topmost: bool = True   # False if time ran out before this was certain
 
 
 @dataclass
@@ -428,8 +451,9 @@ def find_combinations(targets, small_values, use_negatives=False,
     big = [int(v.scaleb(places)) for v in targets]
     small = [int(v.scaleb(places)) for v in small_values]
 
-    groups, statuses = match_all(big, small, deadline, progress)
-    rows = [Row(targets[t], statuses[t], [small_values[i] for i in groups.get(t, ())])
+    groups, statuses, unsure = match_all(big, small, deadline, progress)
+    rows = [Row(targets[t], statuses[t], [small_values[i] for i in groups.get(t, ())],
+                t not in unsure)
             for t in range(len(targets))]
     used = {i for group in groups.values() for i in group}
     unused = [i for i in range(len(small)) if i not in used]
@@ -438,9 +462,9 @@ def find_combinations(targets, small_values, use_negatives=False,
     reverse_rows = []
     if unused and still_open:
         progress(len(groups), len(targets), "Checking the reverse direction")
-        back, back_status = match_all([small[i] for i in unused],
-                                      [big[t] for t in still_open],
-                                      max(deadline, time.monotonic() + 5))
+        back, back_status, _ = match_all([small[i] for i in unused],
+                                         [big[t] for t in still_open],
+                                         max(deadline, time.monotonic() + 5))
         reverse_rows = [Row(small_values[i], back_status[k],
                             [targets[still_open[j]] for j in back.get(k, ())])
                         for k, i in enumerate(unused)]

@@ -69,6 +69,13 @@ class MatchTests(unittest.TestCase):
         result = find_combinations(dec(6, 4), dec(10, 10))
         self.assertEqual([r.status for r in result.reverse_rows], [MATCHED, IN_USE])
 
+    def test_progress_names_the_target(self):
+        steps = []
+        find_combinations(dec(5, "1500.50", 9), dec(5, 1500, "0.50", 2),
+                          progress=lambda *step: steps.append(step))
+        self.assertIn((1, 3, "Processing target 2 of 3: 1,500.50"), steps)
+        self.assertIn((2, 3, "Processing target 3 of 3: 9"), steps)
+
     def test_empty_and_zero(self):
         self.assertEqual(find_combinations([], dec(1)).rows, [])
         self.assertEqual(find_combinations(dec(1), []).rows[0].status, IMPOSSIBLE)

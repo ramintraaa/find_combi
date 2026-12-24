@@ -364,17 +364,18 @@ def solve_topmost(values, ids, target, deadline, rng):
 
 # -------------------------------------------------------------- many targets
 
-def match_all(targets, values, deadline, progress=lambda done, total, text: None):
+def match_all(targets, values, deadline, progress=lambda done, text, target=None: None):
     """Match integer targets with integer values.
 
     Returns (groups, statuses, unsure): groups maps target number to value
     numbers, and unsure holds matched targets whose group is correct but not
-    proven to be the topmost one.
+    proven to be the topmost one. progress gets the number of matches so far,
+    the current step and, if there is one, the number of the current target.
     """
     rng = random.Random(1)
     groups, statuses, unsure = {}, {}, set()
     total = len(targets)
-    progress(0, total, "Looking for exact matches")
+    progress(0, "Looking for exact matches")
     by_value = {}
     for i, v in enumerate(values):
         by_value.setdefault(v, []).append(i)
@@ -388,11 +389,11 @@ def match_all(targets, values, deadline, progress=lambda done, total, text: None
     waiting = [t for t in range(total) if t not in groups]
     open_targets = []
     for k, t in enumerate(waiting):
-        progress(len(groups), total, "Looking for groups")
         now = time.monotonic()
         if now > deadline:
             statuses[t] = NOT_FOUND
             continue
+        progress(len(groups), "Processing", t)
         # A hard target may use a good part of the time, but not all of it.
         share = max(2.0, (deadline - now) / min(4, len(waiting) - k))
         free = [i for i in everything if i not in used]
@@ -413,11 +414,10 @@ def match_all(targets, values, deadline, progress=lambda done, total, text: None
     for t in open_targets:
         statuses[t] = NOT_FOUND
         if time.monotonic() < deadline:
-            progress(len(groups), total, "Checking open targets")
+            progress(len(groups), "Checking why there is no match for", t)
             group, sure = _find_any(values, everything, targets[t],
                                     min(deadline, time.monotonic() + 3), rng)
             statuses[t] = IN_USE if group else IMPOSSIBLE if sure else NOT_FOUND
-    progress(len(groups), total, "Finishing")
     return groups, statuses, unsure
 
 
@@ -441,7 +441,11 @@ class Result:
 
 def find_combinations(targets, small_values, use_negatives=False,
                       time_limit=60, progress=lambda done, total, text: None):
-    """Match Decimal targets with Decimal small values."""
+    """Match Decimal targets with Decimal small values.
+
+    progress gets the number of matches, the number of targets and a text that
+    names the target being worked on.
+    """
     started = time.monotonic()
     deadline = started + time_limit
     if not use_negatives:
@@ -451,7 +455,12 @@ def find_combinations(targets, small_values, use_negatives=False,
     big = [int(v.scaleb(places)) for v in targets]
     small = [int(v.scaleb(places)) for v in small_values]
 
-    groups, statuses, unsure = match_all(big, small, deadline, progress)
+    def report(done, step, t=None):
+        if t is not None:
+            step += f" target {t + 1} of {len(targets)}: {targets[t]:,f}"
+        progress(done, len(targets), step)
+
+    groups, statuses, unsure = match_all(big, small, deadline, report)
     rows = [Row(targets[t], statuses[t], [small_values[i] for i in groups.get(t, ())],
                 t not in unsure)
             for t in range(len(targets))]
@@ -461,10 +470,16 @@ def find_combinations(targets, small_values, use_negatives=False,
 
     reverse_rows = []
     if unused and still_open:
-        progress(len(groups), len(targets), "Checking the reverse direction")
+        def report_reverse(_done, step, k=None):
+            step = "Checking the reverse direction"
+            if k is not None:
+                step += (f", unused smaller value {k + 1} of {len(unused)}: "
+                         f"{small_values[unused[k]]:,f}")
+            progress(len(groups), len(targets), step)
+
         back, back_status, _ = match_all([small[i] for i in unused],
                                          [big[t] for t in still_open],
-                                         max(deadline, time.monotonic() + 5))
+                                         max(deadline, time.monotonic() + 5), report_reverse)
         reverse_rows = [Row(small_values[i], back_status[k],
                             [targets[still_open[j]] for j in back.get(k, ())])
                         for k, i in enumerate(unused)]

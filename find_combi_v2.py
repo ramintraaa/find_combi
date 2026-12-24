@@ -2,6 +2,7 @@
 import csv
 import multiprocessing
 import queue
+import time
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
@@ -196,6 +197,7 @@ class App:
         self.process = None
         self.output = None
         self.result = None
+        self.step, self.step_started = "", 0.0
         self.negatives = tk.BooleanVar(value=False)
         self.limit = tk.StringVar(value="60")
         root.title("Combination Finder V2")
@@ -339,7 +341,7 @@ class App:
             daemon=True)
         self.process.start()
         self._running(True)
-        self.status.configure(text="Starting")
+        self.step, self.step_started = "Starting", time.monotonic()
         self.root.after(80, self._poll)
 
     def _running(self, running):
@@ -361,7 +363,8 @@ class App:
                 if kind == "progress":
                     done, total, text = data
                     self.bar.configure(maximum=max(total, 1), value=done)
-                    self.status.configure(text=f"{text}: {done} of {total} matched")
+                    if text != self.step:
+                        self.step, self.step_started = text, time.monotonic()
                 else:
                     self._finish()
                     if kind == "result":
@@ -376,6 +379,9 @@ class App:
             self._finish()
             self.status.configure(text="The search stopped unexpectedly. Please try again.")
             return
+        # The seconds restart with every target, so a slow one stands out.
+        seconds = int(time.monotonic() - self.step_started)
+        self.status.configure(text=self.step + (f"  ({seconds} s)" if seconds else ""))
         self.root.after(80, self._poll)
 
     def _finish(self):
@@ -386,7 +392,7 @@ class App:
         if self.process:
             self.process.terminate()
             self._finish()
-            self.status.configure(text="Cancelled.")
+            self.status.configure(text=f"Cancelled. Last step: {self.step}")
 
     def close(self):
         if self.process:

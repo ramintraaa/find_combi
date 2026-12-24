@@ -14,6 +14,9 @@ MUTED = "#5f6c7b"
 BORDER = "#d5dbe1"
 ACCENT = "#1f6feb"
 ERROR = "#b42318"
+STRIPE = "#f7f9fb"
+CHIP = "#e3edfd"
+CHIP_BORDER = "#9dbdf0"
 
 STATUS_TEXT = {
     engine.MATCHED: "Matched",
@@ -95,6 +98,98 @@ class AmountBox(ttk.Frame):
                                    text=f"{len(amounts):,} values   Total {money(total)}")
 
 
+class ResultTable(ttk.Frame):
+    """Rows of text columns, then a last column of text or boxed values.
+
+    Every value in a list gets its own box, and long lists wrap onto more
+    lines, so it is always clear where one value ends and the next begins.
+    """
+
+    def __init__(self, parent, titles, centered=()):
+        super().__init__(parent, style="Card.TFrame")
+        self.titles, self.centered = titles, centered
+        self.rows = []
+        self.drawn_width = None
+        self.pending = None
+        self.font = font.nametofont("TkDefaultFont")
+        self.bold = self.font.copy()
+        self.bold.configure(weight="bold")
+        self.line = self.font.metrics("linespace")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+        self.head = tk.Canvas(self, height=self.line + 14, bg=BACKGROUND, highlightthickness=0)
+        self.head.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.body = tk.Canvas(self, width=700, height=(self.line + 18) * 7, bg=CARD,
+                              highlightthickness=0, yscrollincrement=self.line)
+        self.body.grid(row=1, column=0, sticky="nsew")
+        bar = ttk.Scrollbar(self, command=self.body.yview)
+        bar.grid(row=1, column=1, sticky="ns")
+        self.body.configure(yscrollcommand=bar.set)
+        self.body.bind("<Configure>", self._resized)
+        self.body.bind("<MouseWheel>", lambda e: self._scroll(-1 if e.delta > 0 else 1))
+        self.body.bind("<Button-4>", lambda _e: self._scroll(-1))
+        self.body.bind("<Button-5>", lambda _e: self._scroll(1))
+
+    def _scroll(self, direction):
+        if self.body.yview() != (0.0, 1.0):
+            self.body.yview_scroll(direction * 3, "units")
+
+    def show(self, rows):
+        """rows: tuples of strings; the last item may be a list of strings."""
+        self.rows = rows
+        self._draw()
+        self.body.yview_moveto(0)
+
+    def _resized(self, event):
+        if event.width != self.drawn_width:
+            if self.pending:
+                self.after_cancel(self.pending)
+            self.pending = self.after(60, self._draw)
+
+    def _draw(self):
+        self.pending = None
+        self.drawn_width = width = self.body.winfo_width()
+        body, head, pad = self.body, self.head, 14
+        body.delete("all")
+        head.delete("all")
+
+        left = 0
+        columns = []  # (x, anchor) of each text column
+        for k, title in enumerate(self.titles[:-1]):
+            size = 2 * pad + max([self.bold.measure(title)]
+                                 + [self.font.measure(row[k]) for row in self.rows])
+            columns.append((left + size // 2, "n") if k in self.centered
+                           else (left + size - pad, "ne"))
+            left += size
+        left += pad
+        for (x, anchor), title in zip([*columns, (left, "nw")], self.titles):
+            head.create_text(x, 7, text=title, anchor=anchor, font=self.bold, fill=TEXT)
+
+        y = 0
+        for number, row in enumerate(self.rows):
+            stripe = body.create_rectangle(0, 0, 0, 0, width=0,
+                                           fill=CARD if number % 2 == 0 else STRIPE)
+            row_top, top = y, y + 9
+            for (x, anchor), text in zip(columns, row):
+                body.create_text(x, top, text=text, anchor=anchor, font=self.font, fill=TEXT)
+            if isinstance(row[-1], str):
+                body.create_text(left, top, text=row[-1], anchor="nw", font=self.font, fill=TEXT)
+            else:
+                x = left
+                for text in row[-1]:
+                    size = self.font.measure(text) + 16
+                    if x > left and x + size > width - pad:
+                        x, top = left, top + self.line + 12
+                    body.create_rectangle(x, top - 3, x + size, top + self.line + 3,
+                                          fill=CHIP, outline=CHIP_BORDER)
+                    body.create_text(x + 8, top, text=text, anchor="nw",
+                                     font=self.font, fill=TEXT)
+                    x += size + 8
+            y = top + self.line + 9
+            body.coords(stripe, 0, row_top, width, y)
+        body.configure(scrollregion=(0, 0, width, max(y, 1)))
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -140,9 +235,6 @@ class App:
             style.configure(f"{side}.TScrollbar", background="#c3cbd4", troughcolor=BACKGROUND,
                             bordercolor=BACKGROUND, arrowcolor=MUTED, gripcount=0)
             style.map(f"{side}.TScrollbar", background=[("disabled", BACKGROUND)])
-        style.configure("Treeview", background=CARD, fieldbackground=CARD,
-                        rowheight=base.metrics("linespace") + 10)
-        style.configure("Treeview.Heading", font=self.bold, padding=5)
         style.configure("TProgressbar", background=ACCENT, troughcolor=BORDER)
 
     def _build(self):
@@ -188,13 +280,13 @@ class App:
 
         self.tabs = ttk.Notebook(page)
         self.tabs.grid(row=3, column=0, columnspan=2, sticky="nsew")
-        parts = (("target", "Target", 130, "e"), ("count", "Count", 60, "center"),
-                 ("parts", "Smaller values used", 520, "w"))
-        self.matched = self._table(parts)
-        self.unmatched = self._table((("target", "Target", 130, "e"),
-                                      ("why", "Reason", 580, "w")))
-        self.unused = self._table((("value", "Smaller value", 130, "e"),
-                                   ("parts", "Can be made from unmatched targets", 580, "w")))
+        self.matched = ResultTable(self.tabs, ("Target", "Count", "Smaller values used"),
+                                   centered=(1,))
+        self.unmatched = ResultTable(self.tabs, ("Target", "Reason"))
+        self.unused = ResultTable(self.tabs, ("Smaller value",
+                                              "Can be made from unmatched targets"))
+        for table in (self.matched, self.unmatched, self.unused):
+            self.tabs.add(table)
         self._tab_titles()
 
         actions = ttk.Frame(page)
@@ -205,24 +297,6 @@ class App:
         self.save = ttk.Button(actions, text="Save as CSV", command=self.save_results,
                                state="disabled")
         self.save.pack(side="left")
-
-    def _table(self, columns):
-        frame = ttk.Frame(self.tabs, style="Card.TFrame")
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
-        table = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings", height=8)
-        for name, title, width, anchor in columns:
-            table.heading(name, text=title, anchor=anchor)
-            table.column(name, width=width, minwidth=width if width < 200 else 200,
-                         anchor=anchor, stretch=width > 200)
-        down = ttk.Scrollbar(frame, command=table.yview)
-        across = ttk.Scrollbar(frame, orient="horizontal", command=table.xview)
-        table.configure(yscrollcommand=down.set, xscrollcommand=across.set)
-        table.grid(row=0, column=0, sticky="nsew")
-        down.grid(row=0, column=1, sticky="ns")
-        across.grid(row=1, column=0, sticky="ew")
-        self.tabs.add(frame)
-        return table
 
     def _tab_titles(self, matched=0, unmatched=0, unused=0):
         for index, title in enumerate((f"Matched ({matched})", f"Unmatched targets ({unmatched})",
@@ -324,27 +398,19 @@ class App:
     def _show(self, result):
         self.result = result
         for table in (self.matched, self.unmatched, self.unused):
-            table.delete(*table.get_children())
+            table.show([])
         for button in (self.copy, self.save):
             button.configure(state="normal" if result else "disabled")
         if not result:
             self._tab_titles()
             return
-        longest = 0
-        for row in result.rows:
-            if row.parts:
-                text = "   ".join(map(money, row.parts))
-                longest = max(longest, len(text))
-                self.matched.insert("", "end", values=(money(row.target), len(row.parts), text))
-            else:
-                self.unmatched.insert("", "end",
-                                      values=(money(row.target), STATUS_TEXT[row.status]))
-        digit = font.nametofont("TkDefaultFont").measure("0")
-        self.matched.column("parts", minwidth=max(200, longest * digit))
+        self.matched.show([(money(row.target), str(len(row.parts)), list(map(money, row.parts)))
+                           for row in result.rows if row.parts])
+        self.unmatched.show([(money(row.target), STATUS_TEXT[row.status])
+                             for row in result.rows if not row.parts])
         reverse = result.reverse_rows
-        for k, value in enumerate(result.unused):
-            made = reverse[k].parts if reverse else []
-            self.unused.insert("", "end", values=(money(value), "   ".join(map(money, made))))
+        self.unused.show([(money(value), list(map(money, reverse[k].parts)) if reverse else [])
+                          for k, value in enumerate(result.unused)])
         matched = sum(bool(row.parts) for row in result.rows)
         self._tab_titles(matched, len(result.rows) - matched, len(result.unused))
         self.tabs.select(0 if matched else 1)
